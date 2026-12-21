@@ -1,0 +1,14 @@
+id = "achernar_lyrics"
+name = "Achernar Lyrics"
+version = "0.1.0"
+description = "Synced lyrics for whatever is playing on this PC (Spotify, browser, ...)."
+authors = ["Achernar"]
+license = "MIT"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "11cd4438f756aa5ed1fb90802dfde0cf7a9e38be"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

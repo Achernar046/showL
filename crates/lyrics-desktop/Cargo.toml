@@ -1,0 +1,13 @@
+[package]
+name = "lyrics-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+directories = "6.0.0"
+eframe = "0.38"
+global-hotkey = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lyrics-core = { version = "0.1.0", path = "../lyrics-core" }
+windows = { version = "0.101.0", features = ["Media_Control", "Storage_Streams"] }
+winit = "0.30"
