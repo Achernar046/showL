@@ -45,3 +45,6 @@ No lyrics showing? The song may have no synced lyrics on LRCLIB. Mod missing fro
 Optional: run `lyrics-desktop.exe` on its own for a transparent overlay window instead of the in-game lyrics.
 
 See `CLAUDE.md` for details and what was tested in game.
+
+## License
+MIT, see `LICENSE`. Lyrics belong to their owners and come from LRCLIB.
