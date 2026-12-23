@@ -1,6 +1,6 @@
 id = "achernar_lyrics"
 name = "Achernar Lyrics"
-version = "0.1.0"
+version = "0.1.1"
 description = "Synced lyrics for whatever is playing on this PC (Spotify, browser, ...)."
 authors = ["Achernar"]
 license = "MIT"

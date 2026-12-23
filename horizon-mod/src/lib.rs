@@ -9,7 +9,8 @@ use mod_api::client::hud_layout::PoseOp;
 use mod_api::text::TextStyle;
 use mod_api::{
     ClientHost, ClientTickPostEvent, CommandEvent, DrawContext, Flow, GuiDraw, GuiRenderPostEvent, Hooks,
-    Identifier, Registrar, RegistrationContext, SettingSpec, Text,
+    Identifier, Registrar, RegistrationContext, ScreenMouseButtonPressedPreEvent, ScreenMouseDraggedPreEvent,
+    ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, SettingSpec, Text,
 };
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -23,6 +24,16 @@ const DIM: u32 = 0xFFA0_A0A0;
 const BG: u32 = 0x8000_0000;
 const ANIM_SECS: f32 = 0.3;
 const EXIT_SECS: f32 = 0.4;
+const MOD_ID: &str = "achernar_lyrics";
+/// Top left of the widget while it is being dragged in the editor.
+/// Side offset (-1..1) of the last line spawned in the world, so two lines never come in the same place.
+static LAST_SIDE: AtomicU32 = AtomicU32::new(0);
+static DRAG: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+/// GUI size of the last frame the HUD drew (the mouse hooks have no draw context).
+static GUI_SIZE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+fn gui_size() -> [f32; 2] {
+    [f32::from_bits(GUI_SIZE[0].load(Ordering::Relaxed)), f32::from_bits(GUI_SIZE[1].load(Ordering::Relaxed))]
+}
 const COVER_SPRITE: &str = "achernar_lyrics:cover";
 static COVER_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -256,6 +267,17 @@ struct Fmt {
     bold: bool,
     shadow: bool,
     glow: bool,
+    /// 0 plain, 1 outline, 2 neon, 3 embossed, 4 retro (hard offset shadow).
+    look: u32,
+}
+
+/// Device pixels per GUI pixel, kept from the last HUD frame: text lands on whole pixels only if it is drawn at a multiple of 1/this.
+static GUI_SCALE: AtomicU32 = AtomicU32::new(1);
+/// Crisp text: snap scale and position to whole device pixels (a fractional scale smears the bitmap font).
+static CRISP: AtomicU32 = AtomicU32::new(1);
+fn snap(v: f32) -> f32 {
+    let g = GUI_SCALE.load(Ordering::Relaxed).max(1) as f32;
+    if CRISP.load(Ordering::Relaxed) == 0 { v } else { (v * g).round() / g }
 }
 
 /// Per-part effect: `[dx, dy, alpha multiplier]` for part `i`.
@@ -267,6 +289,10 @@ fn put_fx<S: AsRef<str>>(b: &mut dyn DrawContext, parts: &[(S, u32)], cx: f32, y
     let mut style = TextStyle::default();
     style.bold = Some(fmt.bold);
     let w: f32 = parts.iter().map(|p| b.text_width(p.0.as_ref())).sum();
+    let g = GUI_SCALE.load(Ordering::Relaxed).max(1) as f32;
+    // Never below one device pixel per texel, and on a whole device pixel.
+    let scale = if CRISP.load(Ordering::Relaxed) == 0 { scale } else { ((scale * g).round().max(1.0)) / g };
+    let (cx, y) = (snap(cx), snap(y));
     let mut ops = vec![GuiDraw::Push(vec![PoseOp::Translate(cx, y), PoseOp::Scale(scale * xs, scale)])];
     if bg >> 24 != 0 {
         ops.push(GuiDraw::Fill { x0: (-w / 2.0 - 4.0) as i32, y0: -3, x1: (w / 2.0 + 4.0) as i32, y1: 10, color: bg });
@@ -276,23 +302,51 @@ fn put_fx<S: AsRef<str>>(b: &mut dyn DrawContext, parts: &[(S, u32)], cx: f32, y
         let text = text.as_ref();
         let [dx, dy, a] = fx(i);
         let color = alpha(*color, a);
+        let mut copy = |ox: f32, oy: f32, c: u32| {
+            ops.push(GuiDraw::Text {
+                text: Text::literal(text).with_style(style.clone()),
+                x: (x + dx + ox).round() as i32,
+                y: (dy + oy).round() as i32,
+                color: c,
+                shadow: false,
+            });
+        };
+        let dark = alpha(0xFF00_0000, a);
         if fmt.glow {
             for (gx, gy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-                ops.push(GuiDraw::Text {
-                    text: Text::literal(text).with_style(style.clone()),
-                    x: (x + dx + gx).round() as i32,
-                    y: (dy + gy).round() as i32,
-                    color: alpha(color, 0.3),
-                    shadow: false,
-                });
+                copy(gx, gy, alpha(color, 0.3));
             }
+        }
+        match fmt.look {
+            1 => {
+                for (ox, oy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+                    copy(ox, oy, dark);
+                }
+            }
+            2 => {
+                for (ox, oy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+                    copy(ox, oy, alpha(color, 0.18));
+                }
+                for (ox, oy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                    copy(ox, oy, alpha(color, 0.4));
+                }
+            }
+            3 => {
+                copy(1.0, 1.0, dark);
+                copy(-1.0, -1.0, alpha(0xFFFF_FFFF, a * 0.5));
+            }
+            4 => {
+                copy(2.0, 2.0, alpha(0xFF30_3030, a));
+                copy(1.0, 1.0, alpha(0xFF30_3030, a));
+            }
+            _ => {}
         }
         ops.push(GuiDraw::Text {
             text: Text::literal(text).with_style(style.clone()),
             x: (x + dx).round() as i32,
             y: dy.round() as i32,
             color,
-            shadow: fmt.shadow,
+            shadow: fmt.shadow && fmt.look == 0,
         });
         x += b.text_width(text);
     }
@@ -479,7 +533,7 @@ fn style(host: &dyn ClientHost) -> Style {
         previous: on("previous", true),
         upper: on("uppercase", false),
         sparkle: on("sparkle", false),
-        fmt: Fmt { bold: on("bold", false), shadow: on("shadow", true), glow: on("glow", false) },
+        fmt: Fmt { bold: on("bold", false), shadow: on("shadow", true), glow: on("glow", false), look: host.setting_choice("text_look").unwrap_or(1) },
         bg: if on("background", true) { BG } else { 0 },
     };
     // Presets: (colour mode, c1, c2, enter, exit, karaoke, bold, upper, shadow, background)
@@ -501,7 +555,7 @@ fn style(host: &dyn ClientHost) -> Style {
         (s.c1, s.c2) = (0xFF00_0000 | c1, 0xFF00_0000 | c2);
         (s.enter, s.exit, s.karaoke) = (enter, exit, karaoke);
         s.upper = upper;
-        s.fmt = Fmt { bold, shadow, glow: s.fmt.glow };
+        s.fmt = Fmt { bold, shadow, glow: s.fmt.glow, look: s.fmt.look };
         s.bg = if bg { BG } else { 0 };
     }
     s
@@ -722,8 +776,15 @@ fn world(b: &mut dyn DrawContext, host: &dyn ClientHost, st: &mut State, pos: u6
         let seed = st.line_no as f32 + (now % 10_000) as f32 * 0.37;
         let r = |k: f32| hash(seed as usize, seed * 0.13 + k) as f64 * 2.0 - 1.0;
         let spread = num("side_spread", 12.0);
+        // Not the same spot twice in a row: if this direction is close to the last one, go to the other side.
+        let last = f32::from_bits(LAST_SIDE.load(Ordering::Relaxed)) as f64;
+        let mut side = r(1.0);
+        if (side - last).abs() < 0.4 {
+            side = if last > 0.0 { -side.abs().max(0.5) } else { side.abs().max(0.5) };
+        }
+        LAST_SIDE.store((side as f32).to_bits(), Ordering::Relaxed);
         let (yaw, pitch) = (
-            (cam.yaw as f64 + r(1.0) * spread).to_radians(),
+            (cam.yaw as f64 + side * spread).to_radians(),
             (cam.pitch as f64 + r(2.0) * spread * 0.4).to_radians(),
         );
         // Speed lead: seconds of travel to put the line ahead by.
@@ -733,7 +794,8 @@ fn world(b: &mut dyn DrawContext, host: &dyn ClientHost, st: &mut State, pos: u6
         st.ref_y = eye[1];
         st.glide = [0.0; 3];
         let base = num("world_distance", 5.0);
-        let d = (base * (1.0 + r(3.0) * num("distance_spread", 0.4))).max(1.5) + lead;
+        // "Distance" is the nearest a line appears; the random part only ever pushes it further away.
+        let d = (base * (1.0 + (r(3.0) * 0.5 + 0.5) * num("distance_spread", 0.6))).max(3.5) + lead;
         [
             eye[0] - yaw.sin() * pitch.cos() * d,
             eye[1] - pitch.sin() * d + num("world_height", 0.0),
@@ -771,7 +833,7 @@ fn world(b: &mut dyn DrawContext, host: &dyn ClientHost, st: &mut State, pos: u6
 
     // Keep on screen: clamp, and slide there at the return speed instead of snapping.
     let (mut x, mut y) = (tx, ty);
-    if host.setting_bool("keep_on_screen").unwrap_or(true) {
+    if host.setting_bool("keep_on_screen").unwrap_or(false) {
         let half = b.text_width(&st.frame.cur).max(40.0) * scale * xs / 2.0 + 6.0;
         let (cx, cy) = (tx.clamp(half, (sw - half).max(half)), ty.clamp(20.0, (sh - 40.0).max(20.0)));
         let speed = num("return_speed", 6.0) as f32;
@@ -793,10 +855,34 @@ fn world(b: &mut dyn DrawContext, host: &dyn ClientHost, st: &mut State, pos: u6
     rows(b, st, pos, sty, x, y, 14.0 * scale, scale, xs, max_w);
 }
 
+/// Where the widget sits: (x, y, unscaled w, unscaled h, scale). Custom x/y (percent, from the editor) beat the corner.
+fn widget_rect(host: &dyn ClientHost, [sw, sh]: [f32; 2]) -> (f32, f32, i32, i32, f32) {
+    let scale = host.setting_f64("widget_scale").unwrap_or(1.0) as f32;
+    let (w, h) = match host.setting_choice("widget_style").unwrap_or(0) {
+        0 => (170, 44),
+        1 => (150, 16),
+        _ => (130, 22),
+    };
+    let m = 6.0;
+    let (bw, bh) = (w as f32 * scale, h as f32 * scale);
+    let (cx, cy) = (host.setting_f64("widget_x").unwrap_or(-1.0), host.setting_f64("widget_y").unwrap_or(-1.0));
+    let (x, y) = if cx >= 0.0 && cy >= 0.0 {
+        (cx as f32 / 100.0 * (sw - bw).max(0.0), cy as f32 / 100.0 * (sh - bh).max(0.0))
+    } else {
+        match host.setting_choice("widget_position").unwrap_or(1) {
+            0 => (m, m),
+            1 => (sw - bw - m, m),
+            2 => (m, sh - bh - m - 24.0),
+            3 => (sw - bw - m, sh - bh - m - 24.0),
+            _ => ((sw - bw) / 2.0, m + 40.0),
+        }
+    };
+    (x, y, w, h, scale)
+}
+
 fn widget(b: &mut dyn DrawContext, host: &dyn ClientHost, st: &State, pos: u64, sty: &Style) {
     let f = &st.frame;
     let num = |k: &str, d: f64| host.setting_f64(k).unwrap_or(d);
-    let scale = num("widget_scale", 1.0) as f32;
     let op = num("widget_opacity", 0.6) as f32;
     let bg = alpha(0xFF00_0000 | host.setting_color("widget_bg").unwrap_or(0), op);
     let title_c = 0xFF00_0000 | host.setting_color("widget_title").unwrap_or(0xFFFFFF);
@@ -806,21 +892,7 @@ fn widget(b: &mut dyn DrawContext, host: &dyn ClientHost, st: &State, pos: u64, 
 
     let cover = st.cover.filter(|_| kind == 0);
     let text_x = if cover.is_some() { 44 } else { 4 };
-    let (w, h) = match kind {
-        0 => (170, 44),
-        1 => (150, 16),
-        _ => (130, 22),
-    };
-    let [sw, sh] = b.size();
-    let m = 6.0;
-    let (bw, bh) = (w as f32 * scale, h as f32 * scale);
-    let (x, y) = match host.setting_choice("widget_position").unwrap_or(1) {
-        0 => (m, m),
-        1 => (sw - bw - m, m),
-        2 => (m, sh - bh - m - 24.0),
-        3 => (sw - bw - m, sh - bh - m - 24.0),
-        _ => ((sw - bw) / 2.0, m + 40.0),
-    };
+    let (x, y, w, h, scale) = widget_rect(host, b.size());
     let room = (w - text_x - 4) as f32;
     let second = if f.status.is_empty() { f.artist.clone() } else { f.status.clone() };
     let fill = if f.dur > 0 { (pos as f32 / f.dur as f32).clamp(0.0, 1.0) } else { 0.0 };
@@ -870,61 +942,65 @@ impl Hooks for Mod {
     fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
         let choice = |k: &str, label: &str, opts: &[&str], d| SettingSpec::choice(k, label, opts.iter().copied(), d);
         for spec in [
-            SettingSpec::toggle("show_lyrics", "Show lyrics", true),
+            SettingSpec::toggle("show_lyrics", "[Basics] Show lyrics", true),
+            choice("display", "[Basics] Show lyrics in", &["HUD", "World", "HUD and world"], 0),
             choice(
                 "preset",
-                "Preset",
+                "[Basics] Preset",
                 &["Custom (use the settings)", "Clean", "Neon", "Music Video", "Rainbow Wave", "Karaoke", "Sunset", "Retro", "Elegant", "Dreamy", "Poster"],
                 0,
             ),
-            choice("display", "Show lyrics in", &["HUD", "World", "HUD and world"], 0),
-            choice("layout", "Layout", &["Lines", "One line", "Words"], 0),
-            SettingSpec::toggle("show_widget", "Show player widget", true),
-            choice("widget_style", "Widget style", &["Card", "Compact", "Minimal"], 0),
-            choice("widget_position", "Widget position", &["Top left", "Top right", "Bottom left", "Bottom right", "Top centre"], 1),
-            SettingSpec::range("widget_scale", "Widget scale", 0.5, 3.0, 0.1, 1.0),
-            SettingSpec::range("widget_opacity", "Widget opacity", 0.1, 1.0, 0.05, 0.6),
-            SettingSpec::color("widget_bg", "Widget background", 0x000000),
-            SettingSpec::color("widget_title", "Widget title colour", 0xFFFFFF),
-            choice("widget_bar", "Widget progress bar", &["Off", "Thin", "Thick"], 1),
-            SettingSpec::toggle("hide_paused", "Hide while music is paused", true),
-            choice("color_mode", "Text colour", &["Solid", "Gradient", "Flowing rainbow", "Rainbow by line", "Album cover"], 0),
-            SettingSpec::color("custom_color", "Colour (solid, gradient start)", 0xFFFFFF),
-            SettingSpec::color("custom_color2", "Gradient end", 0xFF55FF),
-            choice("animation", "Enter animation", &["None", "Fade", "Rise", "Drop", "Typewriter", "Pop", "Words", "Wave"], 1),
-            choice("exit_animation", "Exit animation", &["None", "Fade", "Drop", "Rise", "Shrink", "Backspace", "Word by word", "Wave", "Drift"], 1),
-            SettingSpec::range("typewriter_speed", "Typewriter speed (letters/s)", 5.0, 80.0, 1.0, 30.0),
-            choice("idle", "Motion", &["None", "Wave", "Bounce", "Shake", "Pulse", "Float", "Sway"], 0),
-            SettingSpec::range("motion_speed", "Motion speed", 0.2, 4.0, 0.1, 1.0),
-            SettingSpec::range("motion_size", "Motion size", 0.2, 4.0, 0.1, 1.0),
-            SettingSpec::toggle("glow", "Glow", false),
-            SettingSpec::toggle("sparkle", "Sparkle", false),
-            SettingSpec::toggle("typewriter_sync", "Type in time with the song", false),
-            SettingSpec::toggle("karaoke", "Karaoke highlight", true),
-            SettingSpec::toggle("countdown", "Instrumental countdown", true),
-            SettingSpec::toggle("preview", "Show next line", true),
-            SettingSpec::toggle("previous", "Show previous line", true),
-            SettingSpec::toggle("bold", "Bold", false),
-            SettingSpec::toggle("uppercase", "Uppercase", false),
-            SettingSpec::toggle("shadow", "Drop shadow", true),
-            SettingSpec::toggle("background", "Background", true),
-            SettingSpec::range("sync_offset", "Sync offset (ms, + = lyrics sooner)", -3000.0, 3000.0, 50.0, 0.0),
-            SettingSpec::range("text_size", "HUD text size", 0.5, 3.0, 0.1, 1.0),
-            SettingSpec::range("hud_height", "HUD height", 0.0, 400.0, 2.0, 24.0),
-            SettingSpec::range("world_distance", "World: distance", 2.0, 16.0, 0.5, 5.0),
-            SettingSpec::range("world_height", "World: height", -3.0, 3.0, 0.1, 0.0),
-            SettingSpec::range("world_size", "World: text size", 0.3, 4.0, 0.1, 1.0),
-            SettingSpec::range("side_spread", "World: random direction (degrees either side)", 0.0, 60.0, 1.0, 20.0),
-            SettingSpec::range("distance_spread", "World: random distance (0 = always the same)", 0.0, 0.9, 0.05, 0.4),
-            SettingSpec::range("line_width", "World: line width (px, 0 = no wrap)", 0.0, 800.0, 20.0, 320.0),
-            SettingSpec::toggle("face_player", "World: face the player", true),
-            SettingSpec::range("speed_lead", "World: speed lead (seconds ahead)", 0.0, 3.0, 0.1, 0.0),
-            choice("follow_when", "World: follow when", &["Fast only", "Locked"], 0),
-            SettingSpec::range("follow_you", "World: follow you (0 = fixed)", 0.0, 1.0, 0.05, 0.8),
-            SettingSpec::range("height_dead_zone", "World: height dead zone (blocks, 0 = off)", 0.0, 8.0, 0.5, 2.5),
-            SettingSpec::toggle("keep_on_screen", "World: keep on screen", true),
-            SettingSpec::range("return_speed", "World: return speed (10 = instant)", 1.0, 10.0, 1.0, 6.0),
-            choice("teleport", "World: on teleport", &["Stay", "Jump", "Glide"], 0),
+            SettingSpec::range("sync_offset", "[Basics] Sync offset (ms, + = lyrics sooner)", -3000.0, 3000.0, 50.0, 0.0),
+            choice("text_look", "[Text] Text style", &["Plain", "Outline", "Neon", "Embossed", "Retro"], 1),
+            choice("color_mode", "[Text] Text colour", &["Solid", "Gradient", "Flowing rainbow", "Rainbow by line", "Album cover"], 0),
+            SettingSpec::color("custom_color", "[Text] Colour (solid, gradient start)", 0xFFFFFF),
+            SettingSpec::color("custom_color2", "[Text] Gradient end", 0xFF55FF),
+            SettingSpec::range("text_size", "[Text] HUD text size", 0.5, 3.0, 0.1, 1.0),
+            choice("layout", "[Text] Layout", &["Lines", "One line", "Words"], 0),
+            SettingSpec::range("hud_height", "[Text] HUD height", 0.0, 400.0, 2.0, 24.0),
+            SettingSpec::toggle("bold", "[Text] Bold", false),
+            SettingSpec::toggle("uppercase", "[Text] Uppercase", false),
+            SettingSpec::toggle("shadow", "[Text] Drop shadow", true),
+            SettingSpec::toggle("background", "[Text] Background", true),
+            SettingSpec::toggle("crisp", "[Text] Crisp text (snap to whole pixels)", true),
+            SettingSpec::toggle("karaoke", "[Text] Karaoke highlight", true),
+            SettingSpec::toggle("previous", "[Text] Show previous line", true),
+            SettingSpec::toggle("preview", "[Text] Show next line", true),
+            SettingSpec::toggle("countdown", "[Text] Instrumental countdown", true),
+            SettingSpec::toggle("show_widget", "[Widget] Show player widget", true),
+            choice("widget_style", "[Widget] Widget style", &["Card", "Compact", "Minimal"], 0),
+            choice("widget_position", "[Widget] Widget position", &["Top left", "Top right", "Bottom left", "Bottom right", "Top centre"], 1),
+            SettingSpec::range("widget_x", "[Widget] Widget x % (-1 = use the position above; /lyrics edit to drag)", -1.0, 100.0, 0.5, -1.0),
+            SettingSpec::range("widget_y", "[Widget] Widget y % (-1 = use the position above)", -1.0, 100.0, 0.5, -1.0),
+            SettingSpec::range("widget_scale", "[Widget] Widget scale", 0.5, 3.0, 0.1, 1.0),
+            SettingSpec::range("widget_opacity", "[Widget] Widget opacity", 0.1, 1.0, 0.05, 0.6),
+            SettingSpec::color("widget_bg", "[Widget] Widget background", 0x000000),
+            SettingSpec::color("widget_title", "[Widget] Widget title colour", 0xFFFFFF),
+            choice("widget_bar", "[Widget] Widget progress bar", &["Off", "Thin", "Thick"], 1),
+            SettingSpec::toggle("hide_paused", "[Widget] Hide while music is paused", true),
+            choice("animation", "[Motion] Enter animation", &["None", "Fade", "Rise", "Drop", "Typewriter", "Pop", "Words", "Wave"], 1),
+            choice("exit_animation", "[Motion] Exit animation", &["None", "Fade", "Drop", "Rise", "Shrink", "Backspace", "Word by word", "Wave", "Drift"], 1),
+            SettingSpec::range("typewriter_speed", "[Motion] Typewriter speed (letters/s)", 5.0, 80.0, 1.0, 30.0),
+            SettingSpec::toggle("typewriter_sync", "[Motion] Type in time with the song", false),
+            choice("idle", "[Motion] Motion", &["None", "Wave", "Bounce", "Shake", "Pulse", "Float", "Sway"], 0),
+            SettingSpec::range("motion_speed", "[Motion] Motion speed", 0.2, 4.0, 0.1, 1.0),
+            SettingSpec::range("motion_size", "[Motion] Motion size", 0.2, 4.0, 0.1, 1.0),
+            SettingSpec::toggle("glow", "[Motion] Glow", false),
+            SettingSpec::toggle("sparkle", "[Motion] Sparkle", false),
+            SettingSpec::range("world_distance", "[World] distance (nearest)", 3.0, 16.0, 0.5, 6.0),
+            SettingSpec::range("world_height", "[World] height", -3.0, 3.0, 0.1, 0.0),
+            SettingSpec::range("world_size", "[World] text size", 0.3, 4.0, 0.1, 1.0),
+            SettingSpec::range("side_spread", "[World] random direction (degrees either side)", 0.0, 60.0, 1.0, 20.0),
+            SettingSpec::range("distance_spread", "[World] random extra distance (0 = always the same)", 0.0, 1.5, 0.05, 0.6),
+            SettingSpec::range("line_width", "[World] line width (px, 0 = no wrap)", 0.0, 800.0, 20.0, 320.0),
+            SettingSpec::toggle("face_player", "[World] face the player", true),
+            SettingSpec::range("speed_lead", "[World] speed lead (seconds ahead)", 0.0, 3.0, 0.1, 0.0),
+            choice("follow_when", "[World] follow when", &["Fast only", "Locked"], 0),
+            SettingSpec::range("follow_you", "[World] follow you (0 = fixed)", 0.0, 1.0, 0.05, 0.8),
+            SettingSpec::range("height_dead_zone", "[World] height dead zone (blocks, 0 = off)", 0.0, 8.0, 0.5, 2.5),
+            SettingSpec::toggle("keep_on_screen", "[World] keep on screen", false),
+            SettingSpec::range("return_speed", "[World] return speed (10 = instant)", 1.0, 10.0, 1.0, 6.0),
+            choice("teleport", "[World] on teleport", &["Stay", "Jump", "Glide"], 0),
         ] {
             let _ = r.register_setting(spec);
         }
@@ -976,6 +1052,11 @@ impl Hooks for Mod {
         let pos = st.frame.now(st.at);
         let sty = style(host);
         let b = &mut *event.batch;
+        GUI_SCALE.store(host.gui_scale().unwrap_or(1), Ordering::Relaxed);
+        CRISP.store(host.setting_bool("crisp").unwrap_or(true) as u32, Ordering::Relaxed);
+        let [gw, gh] = b.size();
+        GUI_SIZE[0].store(gw.to_bits(), Ordering::Relaxed);
+        GUI_SIZE[1].store(gh.to_bits(), Ordering::Relaxed);
 
         let widget_on = host.setting_bool("show_widget").unwrap_or(true);
         if widget_on {
@@ -999,6 +1080,68 @@ impl Hooks for Mod {
         }
     }
 
+    // ---- the editor: /lyrics edit opens a screen where the widget can be dragged and resized
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        if host.mod_screen() != Some(MOD_ID) {
+            return;
+        }
+        let b = &mut *event.draw;
+        let (x, y, w, h, s) = widget_rect(host, b.size());
+        let (x0, y0, x1, y1) = (x as i32 - 2, y as i32 - 2, (x + w as f32 * s) as i32 + 2, (y + h as f32 * s) as i32 + 2);
+        let edge = 0xFFFF_FF55;
+        let _ = b.gui_paint(&[
+            GuiDraw::Fill { x0, y0, x1, y1: y0 + 1, color: edge },
+            GuiDraw::Fill { x0, y0: y1 - 1, x1, y1, color: edge },
+            GuiDraw::Fill { x0, y0, x1: x0 + 1, y1, color: edge },
+            GuiDraw::Fill { x0: x1 - 1, y0, x1, y1, color: edge },
+        ]);
+        let cw = b.size()[0] / 2.0;
+        put(b, &[("Drag the widget, scroll to resize, right-click to reset, Esc to finish", WHITE)], cw, 12.0, 1.0, BG, Fmt { bold: false, shadow: true, glow: false, look: 1 });
+    }
+
+    fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        let [mx, my] = event.screen.mouse;
+        let (x, y, w, h, s) = widget_rect(host, gui_size());
+        if event.button == 1 {
+            host.set_setting(MOD_ID, "widget_x", "-1");
+            host.set_setting(MOD_ID, "widget_y", "-1");
+        } else if event.button == 0 {
+            *DRAG.lock().unwrap() = (mx >= x && mx <= x + w as f32 * s && my >= y && my <= y + h as f32 * s).then_some([x, y]);
+        }
+        event.cancelled = true;
+        Flow::Cancel
+    }
+
+    fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        if let Some(p) = DRAG.lock().unwrap().as_mut() {
+            let [sw, sh] = gui_size();
+            let (_, _, w, h, s) = widget_rect(host, [sw, sh]);
+            p[0] = (p[0] + event.delta[0]).clamp(0.0, (sw - w as f32 * s).max(0.0));
+            p[1] = (p[1] + event.delta[1]).clamp(0.0, (sh - h as f32 * s).max(0.0));
+            let pct = |v: f32, room: f32| if room > 0.0 { (v / room * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+            host.set_setting(MOD_ID, "widget_x", &format!("{:.1}", pct(p[0], sw - w as f32 * s)));
+            host.set_setting(MOD_ID, "widget_y", &format!("{:.1}", pct(p[1], sh - h as f32 * s)));
+        }
+        event.cancelled = true;
+        Flow::Cancel
+    }
+
+    fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        let s = (host.setting_f64("widget_scale").unwrap_or(1.0) + event.scroll[1].signum() * 0.1).clamp(0.5, 3.0);
+        host.set_setting(MOD_ID, "widget_scale", &format!("{s:.1}"));
+        event.cancelled = true;
+        Flow::Cancel
+    }
+
     fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
         let mut words = event.command.trim().splitn(3, ' ');
         if words.next() != Some("lyrics") {
@@ -1020,11 +1163,14 @@ impl Hooks for Mod {
                 tell_helper(&format!("link {arg}"));
                 "Checking the link...".to_owned()
             }
+            "edit" => {
+                if host.mod_screen_open(MOD_ID) { "Editor open.".to_owned() } else { "Can't open the editor here.".to_owned() }
+            }
             "forget" => {
                 tell_helper("forget");
                 "Forgetting this song's link...".to_owned()
             }
-            _ => "/lyrics offset <+-ms|reset> | /lyrics link <lrclib.net link> | /lyrics forget".to_owned(),
+            _ => "/lyrics offset <+-ms|reset> | link <lrclib.net link> | forget | edit".to_owned(),
         };
         let _ = host.show_action_bar(Text::literal(reply));
         event.cancelled = true;
